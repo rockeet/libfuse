@@ -70,6 +70,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include "cxxopts.hpp"
+#include "tailing_fuse_ioctl.h"
+#include <atomic>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
@@ -118,9 +120,14 @@ namespace std {
 typedef std::unordered_map<SrcId, Inode> InodeMap;
 
 struct OpeningFile {
+    OpeningFile(Inode* ino_, int fd_, bool is_write_)
+        : ino(ino_), fd(fd_), is_write(is_write_) {}
     Inode* ino;
     int fd;
     bool is_write;
+    // Per-open-file blocking mode, set by IOCTL_FUSE_TAILING_READ_ON/OFF.
+    // Off by default: a recovery read returns EOF instead of waiting.
+    std::atomic<bool> blocking_read{false};
 };
 static int get_fd(fuse_file_info *fi) { return ((OpeningFile*)fi->fh)->fd; }
 struct Inode {
@@ -1048,21 +1055,59 @@ static void do_read(fuse_req_t req, size_t size, off_t off, fuse_file_info *fi) 
     buf.buf[0].pos = off;
 
     TRACE_RW_POS("do_read  ", ""); // unknown result len
-    if (off == ino->wpos && fs.tailing_read_timeout) { // tailing read
+    if (fp->blocking_read.load() && off == ino->wpos &&
+        fs.tailing_read_timeout) {
+        // tailing read
         std::unique_lock<std::mutex> lock(ino->m);
         ino->n_blocking_reads++;
+        // Turning blocking off for this file also releases the wait.
+        auto tailing_ready = [&](){
+            return ino->wpos != off || !fp->blocking_read.load();
+        };
         if (fs.tailing_read_timeout > 0) {
-            auto has_tailing_data = [=](){ return ino->wpos != off; };
             auto timeout = std::chrono::milliseconds(fs.tailing_read_timeout);
-            ino->cond.wait_for(lock, timeout, has_tailing_data);
+            ino->cond.wait_for(lock, timeout, tailing_ready);
         } else {
-            ino->cond.wait(lock); // wait infinitely
+            ino->cond.wait(lock, tailing_ready); // wait infinitely
         }
         ino->n_blocking_reads--;
         // even wait fail, it should aslo continue
     }
 
     fuse_reply_data(req, &buf, FUSE_BUF_COPY_FLAGS);
+}
+
+static void sfs_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd,
+                      void *arg, fuse_file_info *fi, unsigned flags,
+                      const void *in_buf, size_t in_bufsz,
+                      size_t out_bufsz) {
+    (void) arg;
+    (void) flags;
+    (void) in_buf;
+    (void) in_bufsz;
+    (void) out_bufsz;
+
+    if (cmd == IOCTL_FUSE_TAILING_READ_ON ||
+        cmd == IOCTL_FUSE_TAILING_READ_OFF) {
+        OpeningFile* fp = fi ? (OpeningFile*)fi->fh : nullptr;
+        if (fp == nullptr) {
+            fuse_reply_err(req, EBADF);
+            return;
+        }
+        Inode& i = get_inode(ino);
+        {
+            std::lock_guard<std::mutex> lock(i.m);
+            fp->blocking_read.store(cmd == IOCTL_FUSE_TAILING_READ_ON);
+            // Turning blocking off must release the readers already waiting.
+            i.cond.notify_all();
+        }
+        fuse_reply_ioctl(req, 0, nullptr, 0);
+        return;
+    }
+
+    // Reply ENOTTY, not ENOSYS: ENOSYS makes the kernel disable ioctl for
+    // the whole mount.
+    fuse_reply_err(req, ENOTTY);
 }
 
 static void sfs_read(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
@@ -1306,6 +1351,7 @@ static void assign_operations(fuse_lowlevel_ops &sfs_oper) {
     sfs_oper.fsync = sfs_fsync;
     sfs_oper.read = sfs_read;
     sfs_oper.write_buf = sfs_write_buf;
+    sfs_oper.ioctl = sfs_ioctl;
     sfs_oper.statfs = sfs_statfs;
 #ifdef HAVE_POSIX_FALLOCATE
     sfs_oper.fallocate = sfs_fallocate;
@@ -1381,7 +1427,8 @@ static cxxopts::ParseResult parse_options(int argc, char **argv) {
         ("trace-rw", "trace print read write")
         ("tailing-read-timeout",
             "In milliseconds, default 3000:"
-            " If readers tailing on a writing file, blocking read requests such time",
+            " readers that enable blocking via IOCTL_FUSE_TAILING_READ_ON"
+            " wait this long at a writer's end (forever if negative)",
                         cxxopts::value<int>()->default_value("3000"))
         ("clone-fd", "use separate fuse device fd for each thread")
         ("direct-io", "enable fuse kernel internal direct-io");
